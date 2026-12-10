@@ -1,5 +1,7 @@
 # Hält npm-Module, Cargo-Crates und SHA-gepinnte GitHub-Actions aktuell —
 # gleiche Triage wie in den anderen Repos.
+# Weniger, gebündelte PRs = weniger Lockfile-Konflikte beim seriellen Mergen durch die T3-Pipeline.
+# Majors kommen weiterhin einzeln.
 version: 2
 updates:
   - package-ecosystem: npm
@@ -9,7 +11,10 @@ updates:
       day: monday
       time: "06:00"
       timezone: Europe/Berlin
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-patch:
+        update-types: [minor, patch]
 
   - package-ecosystem: cargo
     directory: /src-tauri
@@ -18,10 +23,14 @@ updates:
       day: monday
       time: "06:00"
       timezone: Europe/Berlin
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 5
     groups:
+      # Tauri-Crates gehören versionsgleich zusammen.
       tauri:
         patterns: ["tauri*"]
+      # 0.x-Minors sind bei Rust Breaking Changes – nur Patches gesammelt.
+      cargo-patch:
+        update-types: [patch]
 
   - package-ecosystem: github-actions
     directory: /
@@ -30,3 +39,7 @@ updates:
       day: monday
       time: "06:00"
       timezone: Europe/Berlin
+    groups:
+      # SHA-Pins in denselben Workflow-Dateien kollidieren sonst untereinander.
+      actions:
+        patterns: ["*"]
