@@ -1,4 +1,5 @@
 // App window (panel.html) and quick overlay (quick.html; tray click or hotkey): ask the Tableau estate.
+import { addCharts } from './charts.js';
 import { invoke, Channel, listen, t, h, icon, spinner, markdown, wireLinks, logo } from './common.js';
 
 let state = null;
@@ -268,6 +269,7 @@ function renderConsent(answer) {
 function renderAnswer(message) {
   const text = h('div', { class: 'answer-text' });
   text.innerHTML = markdown(message.text);
+  if (message.done && !message.error && !message.stopped) addCharts(text);
   return h('div', { class: 'msg-answer' },
     h('div', { class: 'answer-mark' }, logo(), 'OpenVizPilot', message.mode === 'investigate' && h('span', { class: 'pill accent' }, t('Untersuchen'))),
     message.status && h('div', { class: 'status-line' }, h('span', { class: 'shimmer-text' }, message.status)),
