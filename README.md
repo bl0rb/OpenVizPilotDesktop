@@ -23,6 +23,10 @@ angemeldeten Person auf und streamt Antwort, Analyse-Schritte und Anschlussfrage
 Tool-Runde ist in der App unter „Analyse“ aufklappbar. Was die Person in Tableau nicht sehen
 darf, sieht sie auch hier nicht.
 
+Bei abgeschlossenen Antworten zeichnet die App aus zweispaltigen Tabellen mit 2 bis 24 Kategorien
+und einer einheitlichen Kennzahl lokal Balken- oder Zeitreihendiagramme. Die Werte bleiben als Tabelle
+sichtbar. Workbook-Datenquellen erfordern die entsprechend konfigurierte Enterprise-Middleware ab Tableau 2026.2.
+
 Gebaut mit Tauri 2 wie [Weave Desktop](https://github.com/bl0rb/Weave) und
 [KeyZapper](https://github.com/bl0rb/ClaudeKeyZapper); keine Build-Kette für die Oberfläche
 (`ui/` ist reines HTML/JS).
