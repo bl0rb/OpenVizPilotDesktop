@@ -763,9 +763,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let icon = Image::from_bytes(include_bytes!("../icons/tray.png"))?;
     #[cfg(not(target_os = "macos"))]
     let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
-    let builder = TrayIconBuilder::with_id("openvizpilot")
-        .icon(icon)
-        .icon_as_template(cfg!(target_os = "macos"));
+    // A template only on macOS; elsewhere `icon_templated` sets a plain icon.
+    let builder = TrayIconBuilder::with_id("openvizpilot").icon_templated(icon);
     // No tooltip on macOS: tray-icon covers the status-bar button with its own
     // view that takes the mouse events, so AppKit never sees the pointer leave
     // the button and the tooltip stays on screen.
@@ -920,4 +919,21 @@ fn main() {
             #[cfg(not(target_os = "macos"))]
             let _ = (app, event);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    /// glib before 0.20 is unsound (RUSTSEC-2024-0429); an older GTK stack
+    /// must not slip back into the lockfile. No glib at all is fine too.
+    #[test]
+    fn no_unsound_glib_in_the_lockfile() {
+        let lock = include_str!("../Cargo.lock");
+        for package in lock.split("[[package]]").filter(|package| package.lines().any(|line| line == "name = \"glib\"")) {
+            let version = package.lines().find_map(|line| line.strip_prefix("version = \"")).expect("glib without a version");
+            let version = version.trim_end_matches('"');
+            let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
+            let release = (parts.next().flatten(), parts.next().flatten());
+            assert!(release >= (Some(0), Some(20)), "glib {version} is below 0.20");
+        }
+    }
 }
