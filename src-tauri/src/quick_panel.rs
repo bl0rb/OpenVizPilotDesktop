@@ -5,9 +5,11 @@
 //! tao creates every window as its own NSWindow subclass `TaoWindow`, and
 //! AppKit cannot turn an existing window into a panel. So the object's class
 //! is swapped for an NSPanel subclass with the same memory layout. That is
-//! only sound while tao's class looks exactly as audited (tao 0.37.1): only
-//! NSWindow as superclass, one ivar `focusable` (tao reads and writes it by
-//! name, e.g. in `set_focusable`), and no overrides beyond `TAO_METHODS`.
+//! only sound while tao's class looks exactly as audited (tao 0.38.0): only
+//! NSWindow as superclass, one ivar `ivars` holding tao's `WindowState`
+//! (`focusable` and `maximizable`, two `Cell<bool>`, encoded `[2C]`; tao
+//! reads and writes it at the offset its own class registered, e.g. in
+//! `set_focusable`), and no overrides beyond `TAO_METHODS`.
 //!
 //! By the time the app sets up, WebKit and AppKit already observe the window
 //! by key-value observing, so its class is really `NSKVONotifying_TaoWindow`,
@@ -42,13 +44,17 @@ use std::sync::OnceLock;
 
 /// tao version whose `TaoWindow` (src/platform_impl/macos/window.rs) was checked.
 #[cfg(test)]
-const AUDITED_TAO_VERSION: &str = "0.37.1";
+const AUDITED_TAO_VERSION: &str = "0.38.0";
 const TAO_WINDOW_CLASS: &CStr = c"TaoWindow";
-const FOCUSABLE: &CStr = c"focusable";
+const IVARS: &CStr = c"ivars";
+/// The layout of tao's `WindowState`: two one-byte `Cell<bool>`.
+type WindowState = [u8; 2];
 /// tao's overrides on `TaoWindow`. The panel class answers the first two
-/// itself; `sendEvent:` is dropped -- tao only uses it to start a drag on
-/// windows movable by their background, and `make_panel` refuses those.
-const TAO_METHODS: [&str; 3] = ["canBecomeMainWindow", "canBecomeKeyWindow", "sendEvent:"];
+/// itself; the other two are dropped. tao only uses `sendEvent:` to start a
+/// drag on windows movable by their background, and `setStyleMask:` calls
+/// NSWindow's and then only re-applies `maximizable` to the zoom button, which
+/// only titled windows have. `make_panel` refuses both kinds of window.
+const TAO_METHODS: [&str; 4] = ["canBecomeMainWindow", "canBecomeKeyWindow", "sendEvent:", "setStyleMask:"];
 /// What the key-value-observing subclass may override: its own bookkeeping
 /// and the setter of the one observed key whose notification is safe to lose.
 const KVO_METHODS: [&str; 4] = ["class", "dealloc", "_isKVOA", "setContentView:"];
@@ -65,14 +71,14 @@ extern "C-unwind" fn no(_: &AnyObject, _: Sel) -> Bool {
     Bool::NO
 }
 
-/// NSPanel subclass carrying tao's `focusable` ivar; it becomes the key
+/// NSPanel subclass carrying tao's `ivars` ivar; it becomes the key
 /// window (typing) but never the main window.
 fn panel_class() -> &'static AnyClass {
     static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
     CLASS.get_or_init(|| {
         let mut builder =
             ClassBuilder::new(c"OpenVizPilotQuickPanel", NSPanel::class()).expect("OpenVizPilotQuickPanel registered twice");
-        builder.add_ivar::<Bool>(FOCUSABLE);
+        builder.add_ivar::<WindowState>(IVARS);
         // SAFETY: the signatures match the overridden NSWindow getters.
         unsafe {
             builder.add_method(sel!(canBecomeKeyWindow), yes as extern "C-unwind" fn(_, _) -> _);
@@ -89,23 +95,23 @@ fn method_names(class: &AnyClass) -> Vec<String> {
 /// Whether an object of class `current` may be re-classed as `panel`:
 /// `current` is `expected` or its key-value-observing subclass (see
 /// `check_kvo`); `expected` derives directly from NSWindow, adds nothing but
-/// `focusable` and the known overrides, and has the same size and ivar
-/// offset as the panel class.
+/// `ivars` and the known overrides, and has the same size and ivar offset
+/// and type as the panel class.
 fn check_swap(current: &AnyClass, expected: &CStr, panel: &AnyClass) -> Result<(), String> {
     let current = if current.name() == expected { current } else { check_kvo(current, expected)? };
     if !current.superclass().is_some_and(|superclass| std::ptr::eq(superclass, NSWindow::class())) {
         return Err(format!("{expected:?} no longer derives directly from NSWindow"));
     }
     let ivars: Vec<&CStr> = current.instance_variables().iter().map(|ivar| ivar.name()).collect();
-    if ivars != [FOCUSABLE] {
-        return Err(format!("{expected:?} has the ivars {ivars:?}, expected only \"focusable\""));
+    if ivars != [IVARS] {
+        return Err(format!("{expected:?} has the ivars {ivars:?}, expected only \"ivars\""));
     }
     if let Some(method) = method_names(current).into_iter().find(|method| !TAO_METHODS.contains(&method.as_str())) {
         return Err(format!("{expected:?} overrides {method}, which the panel would drop"));
     }
-    match (current.instance_variable(FOCUSABLE), panel.instance_variable(FOCUSABLE)) {
+    match (current.instance_variable(IVARS), panel.instance_variable(IVARS)) {
         (Some(theirs), Some(ours)) if theirs.offset() == ours.offset() && theirs.type_encoding() == ours.type_encoding() => {}
-        _ => return Err("the \"focusable\" ivar differs in offset or type".into()),
+        _ => return Err("the \"ivars\" ivar differs in offset or type".into()),
     }
     if current.instance_size() != panel.instance_size() {
         return Err(format!("instance size {} differs from the panel's {}", current.instance_size(), panel.instance_size()));
@@ -133,8 +139,9 @@ fn check_kvo<'a>(current: &'a AnyClass, expected: &CStr) -> Result<&'a AnyClass,
 }
 
 /// Makes the window a non-activating panel on every Space, above full-screen
-/// apps. Returns why not if tao's window class is not as audited; the window
-/// is then left untouched.
+/// apps. Returns why not if tao's window class is not as audited, or if the
+/// window needs one of the overrides the panel drops (movable by its
+/// background, or titled); the window is then left untouched.
 ///
 /// # Safety
 /// On the main thread; `pointer` is the live NSWindow behind a tao window.
@@ -145,6 +152,9 @@ pub unsafe fn make_panel(pointer: *mut c_void) -> Result<(), String> {
         check_swap(object.class(), TAO_WINDOW_CLASS, panel)?;
         if (*(pointer as *const NSWindow)).isMovableByWindowBackground() {
             return Err("the window is movable by its background, which needs tao's sendEvent:".into());
+        }
+        if (*(pointer as *const NSWindow)).styleMask().contains(NSWindowStyleMask::Titled) {
+            return Err("the window has a title bar, which needs tao's setStyleMask:".into());
         }
         // SAFETY: check_swap proved both classes have the same size and the
         // only extra ivar at the same offset, and that no override of tao's or
@@ -176,6 +186,8 @@ mod tests {
 
     extern "C-unwind" fn send_event(_: &AnyObject, _: Sel, _: *mut AnyObject) {}
 
+    extern "C-unwind" fn set_style_mask(_: &AnyObject, _: Sel, _: NSWindowStyleMask) {}
+
     /// A class shaped like tao's `TaoWindow`, with optional deviations.
     fn tao_like(name: &CStr, superclass: &AnyClass, deviate: impl FnOnce(&mut ClassBuilder)) -> &'static AnyClass {
         let mut builder = ClassBuilder::new(name, superclass).unwrap();
@@ -184,13 +196,14 @@ mod tests {
             builder.add_method(sel!(canBecomeMainWindow), yes as extern "C-unwind" fn(_, _) -> _);
             builder.add_method(sel!(canBecomeKeyWindow), yes as extern "C-unwind" fn(_, _) -> _);
             builder.add_method(sel!(sendEvent:), send_event as extern "C-unwind" fn(_, _, _));
+            builder.add_method(sel!(setStyleMask:), set_style_mask as extern "C-unwind" fn(_, _, _));
         }
         deviate(&mut builder);
         builder.register()
     }
 
-    fn with_focusable(builder: &mut ClassBuilder) {
-        builder.add_ivar::<Bool>(FOCUSABLE);
+    fn with_ivars(builder: &mut ClassBuilder) {
+        builder.add_ivar::<WindowState>(IVARS);
     }
 
     extern "C-unwind" fn nothing(_: &AnyObject, _: Sel) {}
@@ -217,14 +230,14 @@ mod tests {
 
     #[test]
     fn accepts_the_key_value_observing_subclass_seen_at_runtime() {
-        let tao = tao_like(c"TestTaoWindowObserved", NSWindow::class(), with_focusable);
+        let tao = tao_like(c"TestTaoWindowObserved", NSWindow::class(), with_ivars);
         let kvo = kvo_like(tao, sel!(setContentView:), |_| {});
         assert_eq!(check_swap(kvo, c"TestTaoWindowObserved", panel_class()), Ok(()));
     }
 
     #[test]
     fn refuses_a_key_value_observing_subclass_with_another_observed_setter() {
-        let tao = tao_like(c"TestTaoWindowObservedTitle", NSWindow::class(), with_focusable);
+        let tao = tao_like(c"TestTaoWindowObservedTitle", NSWindow::class(), with_ivars);
         let kvo = kvo_like(tao, sel!(setTitle:), |_| {});
         let error = check_swap(kvo, c"TestTaoWindowObservedTitle", panel_class()).unwrap_err();
         assert!(error.contains("setTitle:"), "{error}");
@@ -232,7 +245,7 @@ mod tests {
 
     #[test]
     fn refuses_a_key_value_observing_subclass_with_state_of_its_own() {
-        let tao = tao_like(c"TestTaoWindowObservedState", NSWindow::class(), with_focusable);
+        let tao = tao_like(c"TestTaoWindowObservedState", NSWindow::class(), with_ivars);
         let kvo = kvo_like(tao, sel!(setContentView:), |builder| {
             builder.add_ivar::<usize>(c"observed");
         });
@@ -242,7 +255,7 @@ mod tests {
 
     #[test]
     fn refuses_a_subclass_that_is_not_key_value_observing() {
-        let tao = tao_like(c"TestTaoWindowSubclassed", NSWindow::class(), with_focusable);
+        let tao = tao_like(c"TestTaoWindowSubclassed", NSWindow::class(), with_ivars);
         let other = ClassBuilder::new(c"OtherTestTaoWindowSubclassed", tao).unwrap().register();
         assert!(check_swap(other, c"TestTaoWindowSubclassed", panel_class()).is_err());
     }
@@ -256,26 +269,26 @@ mod tests {
 
     #[test]
     fn accepts_the_audited_tao_layout() {
-        let class = tao_like(c"TestTaoWindowAudited", NSWindow::class(), with_focusable);
+        let class = tao_like(c"TestTaoWindowAudited", NSWindow::class(), with_ivars);
         assert_eq!(check_swap(class, c"TestTaoWindowAudited", panel_class()), Ok(()));
     }
 
     #[test]
     fn refuses_another_class_name() {
-        let class = tao_like(c"TestTaoWindowRenamed", NSWindow::class(), with_focusable);
+        let class = tao_like(c"TestTaoWindowRenamed", NSWindow::class(), with_ivars);
         assert!(check_swap(class, c"TaoWindow", panel_class()).is_err());
     }
 
     #[test]
     fn refuses_another_superclass() {
-        let class = tao_like(c"TestTaoWindowPanelBased", NSPanel::class(), with_focusable);
+        let class = tao_like(c"TestTaoWindowPanelBased", NSPanel::class(), with_ivars);
         assert!(check_swap(class, c"TestTaoWindowPanelBased", panel_class()).is_err());
     }
 
     #[test]
     fn refuses_an_extra_ivar() {
         let class = tao_like(c"TestTaoWindowExtraIvar", NSWindow::class(), |builder| {
-            builder.add_ivar::<Bool>(FOCUSABLE);
+            builder.add_ivar::<WindowState>(IVARS);
             builder.add_ivar::<usize>(c"progress");
         });
         assert!(check_swap(class, c"TestTaoWindowExtraIvar", panel_class()).is_err());
@@ -288,17 +301,37 @@ mod tests {
     }
 
     #[test]
-    fn refuses_another_ivar_type() {
-        let class = tao_like(c"TestTaoWindowIvarType", NSWindow::class(), |builder| {
-            builder.add_ivar::<u8>(FOCUSABLE);
+    fn refuses_another_ivar_size() {
+        let class = tao_like(c"TestTaoWindowIvarSize", NSWindow::class(), |builder| {
+            builder.add_ivar::<[u8; 3]>(IVARS);
         });
-        assert!(check_swap(class, c"TestTaoWindowIvarType", panel_class()).is_err());
+        let error = check_swap(class, c"TestTaoWindowIvarSize", panel_class()).unwrap_err();
+        assert!(error.contains("offset or type"), "{error}");
+    }
+
+    #[test]
+    fn refuses_another_ivar_encoding() {
+        let class = tao_like(c"TestTaoWindowIvarType", NSWindow::class(), |builder| {
+            builder.add_ivar::<[i8; 2]>(IVARS);
+        });
+        let error = check_swap(class, c"TestTaoWindowIvarType", panel_class()).unwrap_err();
+        assert!(error.contains("offset or type"), "{error}");
+    }
+
+    /// `TaoWindow` up to tao 0.37.1: one `focusable: Bool`.
+    #[test]
+    fn refuses_the_old_focusable_layout() {
+        let class = tao_like(c"TestTaoWindowFocusable", NSWindow::class(), |builder| {
+            builder.add_ivar::<Bool>(c"focusable");
+        });
+        let error = check_swap(class, c"TestTaoWindowFocusable", panel_class()).unwrap_err();
+        assert!(error.contains("expected only"), "{error}");
     }
 
     #[test]
     fn refuses_an_unknown_override_the_swap_would_drop() {
         let class = tao_like(c"TestTaoWindowExtraMethod", NSWindow::class(), |builder| {
-            builder.add_ivar::<Bool>(FOCUSABLE);
+            builder.add_ivar::<WindowState>(IVARS);
             // SAFETY: matches -[NSResponder keyDown:].
             unsafe { builder.add_method(sel!(keyDown:), send_event as extern "C-unwind" fn(_, _, _)) };
         });
